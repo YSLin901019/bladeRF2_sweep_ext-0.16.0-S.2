@@ -822,6 +822,44 @@ int CALL_CONV bladerf_sweep_plan(struct bladerf *dev,
                                  struct bladerf_sweep_plan *plan);
 
 /**
+ * Prepare a sweep over caller-supplied LO positions, reusing Quick Tune
+ * profiles the application already created with bladerf_get_quick_tune().
+ *
+ * No tuning is performed and no profile is allocated: the sample rate, RF
+ * bandwidth and profiles of the application are left untouched, so the same
+ * profiles stay valid for bladerf_schedule_retune().
+ *
+ * Each LO owns the output bins up to the midpoint to its neighbours.
+ * `usable_bandwidth_hz` bounds the LO spacing and may exceed the RF
+ * bandwidth. A bin is reported on the grid `start_freq_hz + i * bin_width`,
+ * so its frequency is accurate to half a bin.
+ *
+ * @param       dev         Device handle
+ * @param[in]   ch          As for bladerf_sweep_plan()
+ * @param[in]   config      Requested configuration; `sample_rate_hz` must
+ *                          equal the current sample rate
+ * @param[in]   lo_hz       LO of each step, strictly increasing, within
+ *                          [start_freq_hz, stop_freq_hz]
+ * @param[in]   quick_tunes Profile of each LO, taken at the current sample
+ *                          rate. Their `nios_profile` numbers must be
+ *                          consecutive (modulo 256).
+ * @param[in]   count       Number of steps, 1 to 256
+ * @param[out]  plan        Resolved plan
+ *
+ * @return 0 on success, ::BLADERF_ERR_INVAL on an invalid request, or as for
+ *         bladerf_sweep_plan()
+ */
+API_EXPORT
+int CALL_CONV bladerf_sweep_plan_profiles(
+    struct bladerf *dev,
+    bladerf_channel ch,
+    const struct bladerf_sweep_config *config,
+    const uint64_t *lo_hz,
+    const struct bladerf_quick_tune *quick_tunes,
+    uint32_t count,
+    struct bladerf_sweep_plan *plan);
+
+/**
  * Execute one complete sweep using a prepared plan and return the stitched
  * spectrum. Repeated calls with the same plan reuse the cached profiles.
  *

@@ -797,6 +797,10 @@ header = """
   int bladerf_sweep_plan(struct bladerf *dev, bladerf_channel ch,
     const struct bladerf_sweep_config *config, struct bladerf_sweep_plan
     *plan);
+  int bladerf_sweep_plan_profiles(struct bladerf *dev, bladerf_channel ch,
+    const struct bladerf_sweep_config *config, const uint64_t *lo_hz,
+    const struct bladerf_quick_tune *quick_tunes, uint32_t count,
+    struct bladerf_sweep_plan *plan);
   int bladerf_sweep_run(struct bladerf *dev, bladerf_channel ch,
     const struct bladerf_sweep_plan *plan, struct bladerf_sweep_result
     *result, unsigned int timeout_ms);

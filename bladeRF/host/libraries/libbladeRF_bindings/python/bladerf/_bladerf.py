@@ -941,6 +941,37 @@ class BladeRF:
         _check_error(ret)
         return plan
 
+    def sweep_plan_profiles(self, ch, lo_hz, quick_tunes, start_freq_hz,
+                            stop_freq_hz, sample_rate_hz=61440000,
+                            usable_bandwidth_hz=50000000, dwell_time_ns=100000,
+                            power_mask=None, smooth_edges=True):
+        """Prepare a sweep over the LOs in `lo_hz`, reusing the profiles in
+        `quick_tunes` (one `struct bladerf_quick_tune *` per LO). Nothing is
+        tuned and the sample rate and bandwidth are left as they are."""
+        count = len(lo_hz)
+        if len(quick_tunes) != count:
+            raise ValueError("lo_hz and quick_tunes differ in length")
+        cfg = ffi.new("struct bladerf_sweep_config *")
+        cfg.start_freq_hz = int(start_freq_hz)
+        cfg.stop_freq_hz = int(stop_freq_hz)
+        cfg.sample_rate_hz = int(sample_rate_hz)
+        cfg.usable_bandwidth_hz = int(usable_bandwidth_hz)
+        cfg.dwell_time_ns = int(dwell_time_ns)
+        cfg.fft_size = 1024
+        cfg.power_mask = (self.SWEEP_POWER_AVG | self.SWEEP_POWER_MAX
+                          if power_mask is None else int(power_mask))
+        cfg.keep_tile_shape = not smooth_edges
+        los = ffi.new("uint64_t[]", [int(f) for f in lo_hz])
+        qts = ffi.new("struct bladerf_quick_tune[]", count)
+        size = ffi.sizeof("struct bladerf_quick_tune")
+        for i, qt in enumerate(quick_tunes):
+            ffi.memmove(qts + i, qt, size)
+        plan = ffi.new("struct bladerf_sweep_plan *")
+        ret = libbladeRF.bladerf_sweep_plan_profiles(self.dev[0], ch, cfg, los,
+                                                     qts, count, plan)
+        _check_error(ret)
+        return plan
+
     def sweep_alloc_result(self, plan):
         """Allocate a result for `plan`; returns (result struct, float
         buffer). The buffer holds result_value_count floats (layout: see

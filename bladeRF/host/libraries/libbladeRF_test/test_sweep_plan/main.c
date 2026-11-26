@@ -601,6 +601,67 @@ out:
     return 0;
 }
 
+/* LOs on a 50 MHz raster, as shared with the IQ preload list */
+static void test_profile_plan(void)
+{
+    struct bladerf_sweep_config c = base_config();
+    struct bladerf2_sweep_tile t[MAX_STEPS];
+    struct bladerf_sweep_plan p;
+    uint64_t lo[MAX_STEPS];
+    uint64_t next = 0;
+    double binw;
+    uint32_t i;
+
+    c.start_freq_hz       = 50000000;
+    c.usable_bandwidth_hz = 50000000;
+    for (i = 0; i < 119; i++) {
+        lo[i] = 75000000 + (uint64_t)i * 50000000;
+    }
+
+    EXPECT(bladerf2_sweep_compute_profile_plan(&c, 61440000, 50000000, lo, 119,
+                                               LO_MIN, LO_MAX, MAX_STEPS, &p,
+                                               t) == 0);
+    EXPECT_EQ_U64(p.step_count, 119);
+    EXPECT_EQ_U64(p.output_bin_count, 99167);
+    EXPECT_EQ_U64(p.usable_bins, 835);
+    EXPECT_EQ_U64(p.actual_rx_rf_bandwidth_hz, 50000000);
+    binw = p.bin_width_hz;
+    for (i = 0; i < p.step_count; i++) {
+        uint32_t m = (p.usable_bins - 1) / 2;
+        /* global bin that holds the LO */
+        double dc = (double)t[i].first_global_bin + m - t[i].first_local_bin;
+        double err = (double)c.start_freq_hz + dc * binw - (double)lo[i];
+
+        EXPECT_EQ_U64(t[i].lo_hz, lo[i]);
+        EXPECT_EQ_U64(t[i].first_global_bin, next); /* no gap, no overlap */
+        EXPECT(t[i].first_local_bin + t[i].bin_count <= p.usable_bins);
+        EXPECT(err <= binw / 2 && err >= -binw / 2);
+        next = (uint64_t)t[i].first_global_bin + t[i].bin_count;
+    }
+    EXPECT_EQ_U64(next, p.output_bin_count);
+
+    /* a missing LO leaves a hole wider than the usable bandwidth */
+    lo[5] = lo[6];
+    for (i = 6; i < 118; i++) {
+        lo[i] = lo[i + 1];
+    }
+    EXPECT(bladerf2_sweep_compute_profile_plan(&c, 61440000, 50000000, lo, 118,
+                                               LO_MIN, LO_MAX, MAX_STEPS, &p,
+                                               t) == BLADERF_ERR_INVAL);
+
+    /* unordered and out of range LOs */
+    lo[0] = 125000000;
+    lo[1] = 75000000;
+    c.stop_freq_hz = 150000000;
+    EXPECT(bladerf2_sweep_compute_profile_plan(&c, 61440000, 50000000, lo, 2,
+                                               LO_MIN, LO_MAX, MAX_STEPS, &p,
+                                               t) == BLADERF_ERR_INVAL);
+    lo[0] = 60000000;
+    EXPECT(bladerf2_sweep_compute_profile_plan(&c, 61440000, 50000000, lo, 1,
+                                               LO_MIN, LO_MAX, MAX_STEPS, &p,
+                                               t) == BLADERF_ERR_RANGE);
+}
+
 int main(int argc, char *argv[])
 {
     bool hw = false, fpga_tuning = false;
@@ -624,6 +685,7 @@ int main(int argc, char *argv[])
     test_bandwidth_policy();
     test_power_masks();
     test_channels();
+    test_profile_plan();
 
     if (hw) {
         run_hw(devstr, fpga_tuning);

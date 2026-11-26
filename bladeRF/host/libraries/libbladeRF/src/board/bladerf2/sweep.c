@@ -94,6 +94,9 @@ struct bladerf2_sweep_state {
     bladerf_channel ch;
     struct bladerf_sweep_plan plan;
     struct bladerf_quick_tune *quick_tunes;
+    /* Tile of each step for plans over caller-supplied profiles; NULL for
+     * the uniform grid of bladerf_sweep_plan() */
+    struct bladerf2_sweep_tile *tiles;
     bool meta_written;
     struct bladerf2_sweep_frame_parser parser;
     struct bladerf_sweep_stream_stats stats;
@@ -118,6 +121,7 @@ void bladerf2_sweep_release(struct bladerf2_board_data *board_data)
         free(board_data->sweep->rx_buf);
         free(board_data->sweep->step_seen);
         free(board_data->sweep->quick_tunes);
+        free(board_data->sweep->tiles);
         free(board_data->sweep);
         board_data->sweep = NULL;
     }
@@ -126,6 +130,9 @@ void bladerf2_sweep_release(struct bladerf2_board_data *board_data)
 static int _sweep_plan_locked(struct bladerf *dev,
                               bladerf_channel ch,
                               const struct bladerf_sweep_config *config,
+                              const uint64_t *lo_hz,
+                              const struct bladerf_quick_tune *quick_tunes,
+                              uint32_t count,
                               struct bladerf_sweep_plan *plan)
 {
     struct bladerf2_board_data *board_data = dev->board_data;
@@ -134,6 +141,7 @@ static int _sweep_plan_locked(struct bladerf *dev,
     bladerf_sample_rate cur_rate, actual_rate;
     bladerf_bandwidth cur_bw, target_bw, actual_bw;
     uint64_t lo_min, lo_max;
+    struct bladerf2_sweep_tile *tiles      = NULL;
     uint32_t i;
     int status;
 
@@ -172,6 +180,27 @@ static int _sweep_plan_locked(struct bladerf *dev,
     lo_max = (uint64_t)(range->max * range->scale);
 
     CHECK_STATUS(dev->board->get_sample_rate(dev, ch, &cur_rate));
+    if (lo_hz != NULL) {
+        /* The caller's profiles: leave rate and bandwidth as they are */
+        if (cur_rate != config->sample_rate_hz) {
+            log_error("%s: sample rate is %u, the plan requests %u\n",
+                      __FUNCTION__, cur_rate, config->sample_rate_hz);
+            return BLADERF_ERR_INVAL;
+        }
+        CHECK_STATUS(dev->board->get_bandwidth(dev, ch, &actual_bw));
+        tiles = calloc(count, sizeof(*tiles));
+        if (tiles == NULL) {
+            return BLADERF_ERR_MEM;
+        }
+        status = bladerf2_sweep_compute_profile_plan(
+            config, cur_rate, actual_bw, lo_hz, count, lo_min, lo_max,
+            NUM_BBP_FASTLOCK_PROFILES, plan, tiles);
+        if (status != 0) {
+            free(tiles);
+            return status;
+        }
+        goto planned;
+    }
     if (cur_rate != config->sample_rate_hz) {
         CHECK_STATUS(dev->board->set_sample_rate(dev, ch, config->sample_rate_hz,
                                                  &actual_rate));
@@ -194,10 +223,13 @@ static int _sweep_plan_locked(struct bladerf *dev,
                                              lo_min, lo_max,
                                              NUM_BBP_FASTLOCK_PROFILES, plan));
 
+planned:
     state = calloc(1, sizeof(*state));
     if (state == NULL) {
+        free(tiles);
         return BLADERF_ERR_MEM;
     }
+    state->tiles = tiles;
     state->quick_tunes = calloc(plan->step_count, sizeof(state->quick_tunes[0]));
     state->step_seen   = calloc((size_t)plan->step_count * plan->channel_count,
                                 sizeof(state->step_seen[0]));
@@ -218,7 +250,12 @@ static int _sweep_plan_locked(struct bladerf *dev,
         goto error;
     }
 
-    for (i = 0; i < plan->step_count; i++) {
+    if (state->tiles != NULL) {
+        memcpy(state->quick_tunes, quick_tunes,
+               plan->step_count * sizeof(state->quick_tunes[0]));
+    }
+
+    for (i = 0; state->tiles == NULL && i < plan->step_count; i++) {
         struct bladerf2_sweep_tile tile;
         bladerf_frequency actual_lo;
         double err;
@@ -269,6 +306,7 @@ error:
     free(state->rx_buf);
     free(state->step_seen);
     free(state->quick_tunes);
+    free(state->tiles);
     free(state);
     return status;
 }
@@ -313,7 +351,7 @@ int bladerf_sweep_plan(struct bladerf *dev,
     }
 
     MUTEX_LOCK(&dev->lock);
-    status = _sweep_plan_locked(dev, ch, config, plan);
+    status = _sweep_plan_locked(dev, ch, config, NULL, NULL, 0, plan);
     MUTEX_UNLOCK(&dev->lock);
 
     return status;
@@ -586,11 +624,14 @@ static float _sweep_median(float *v, uint32_t n)
  * (or the raw LO line, when kept) is not altered. */
 #define SWEEP_FLATTEN_SMOOTH 8
 static void _sweep_flatten_tiles(const struct bladerf_sweep_plan *plan,
+                                 const struct bladerf2_sweep_tile *map,
                                  struct bladerf_sweep_result *result,
                                  uint32_t channels)
 {
     uint32_t b = plan->output_bin_count, U = plan->usable_bins;
-    uint32_t tiles = (U > 0) ? b / U : 0; /* complete tiles only */
+    uint32_t tiles = (U == 0) ? 0
+                     : map    ? plan->step_count
+                              : b / U; /* complete tiles only */
     unsigned planes = _sweep_planes(plan), p;
     uint32_t c, k, t, i, n;
     float *col, *prof, *sm, ref;
@@ -611,7 +652,16 @@ static void _sweep_flatten_tiles(const struct bladerf_sweep_plan *plan,
 
             for (k = 0; k < U; k++) {
                 for (t = 0, n = 0; t < tiles; t++) {
-                    float v = plane[t * U + k];
+                    float v;
+                    if (map == NULL) {
+                        v = plane[t * U + k];
+                    } else if (k >= map[t].first_local_bin &&
+                               k - map[t].first_local_bin < map[t].bin_count) {
+                        v = plane[map[t].first_global_bin + k -
+                                  map[t].first_local_bin];
+                    } else {
+                        continue;
+                    }
                     if (isfinite(v)) {
                         col[n++] = v;
                     }
@@ -647,14 +697,21 @@ static void _sweep_flatten_tiles(const struct bladerf_sweep_plan *plan,
                     sm[k] = (float)(pow(10.0, sm[k] / 10.0) - pow(10.0, ref / 10.0));
                 }
             }
-            for (i = 0; i < b; i++) {
+            for (i = 0, t = 0; i < b; i++) {
                 double lin, floor_lin;
-                if (!isfinite(plane[i]) || sm[i % U] == 0.0f) {
+                uint32_t off = i % U;
+                if (map != NULL) {
+                    while (t + 1 < tiles && i >= map[t + 1].first_global_bin) {
+                        t++;
+                    }
+                    off = i - map[t].first_global_bin + map[t].first_local_bin;
+                }
+                if (!isfinite(plane[i]) || sm[off] == 0.0f) {
                     continue;
                 }
                 lin       = pow(10.0, plane[i] / 10.0);
                 floor_lin = 0.1 * lin; /* never change a bin by more than 10 dB */
-                lin -= sm[i % U];
+                lin -= sm[off];
                 if (lin < floor_lin) {
                     lin = floor_lin;
                 }
@@ -772,8 +829,12 @@ static int _sweep_store_frame(struct bladerf2_sweep_state *state,
     float *avg_out = result->power + (size_t)chan * _sweep_planes(plan) * b;
     float *max_out = avg_out + (want_avg ? b : 0);
 
-    if (f->step >= plan->step_count ||
-        bladerf2_sweep_tile(plan, f->step, &tile) != 0) {
+    if (f->step >= plan->step_count) {
+        return BLADERF_ERR_UNEXPECTED;
+    }
+    if (state->tiles != NULL) {
+        tile = state->tiles[f->step];
+    } else if (bladerf2_sweep_tile(plan, f->step, &tile) != 0) {
         return BLADERF_ERR_UNEXPECTED;
     }
     if ((want_avg && f->avg_plane == NULL) || (want_max && f->max_plane == NULL)) {
@@ -1108,7 +1169,7 @@ static int _sweep_run_locked(struct bladerf *dev,
         }
         free(handled);
         if (!plan->requested.keep_tile_shape) {
-            _sweep_flatten_tiles(plan, result, state->channels);
+            _sweep_flatten_tiles(plan, state->tiles, result, state->channels);
         }
     }
 
@@ -1219,6 +1280,67 @@ void bladerf2_sweep_close(struct bladerf *dev)
         _sweep_reg_write(dev, NIOS_SWEEP_REG_CTRL, NIOS_SWEEP_CTRL_STOP);
         _sweep_stream_stop(dev, board_data->sweep);
     }
+}
+
+int bladerf_sweep_plan_profiles(struct bladerf *dev,
+                                bladerf_channel ch,
+                                const struct bladerf_sweep_config *config,
+                                const uint64_t *lo_hz,
+                                const struct bladerf_quick_tune *quick_tunes,
+                                uint32_t count,
+                                struct bladerf_sweep_plan *plan)
+{
+    int status;
+    uint32_t i;
+
+    CHECK_BOARD_IS_BLADERF2(dev);
+    CHECK_BOARD_STATE(STATE_INITIALIZED);
+    NULL_CHECK(config);
+    NULL_CHECK(lo_hz);
+    NULL_CHECK(quick_tunes);
+    NULL_CHECK(plan);
+
+    if (ch != BLADERF_CHANNEL_RX(0) && ch != BLADERF_CHANNEL_RX(1)) {
+        log_error("%s: an RX channel is required\n", __FUNCTION__);
+        return BLADERF_ERR_INVAL;
+    }
+    if (config->rx_both && ch != BLADERF_CHANNEL_RX(0)) {
+        log_error("%s: rx_both sweeps are planned on RX channel 0\n", __FUNCTION__);
+        return BLADERF_ERR_INVAL;
+    }
+    if (count == 0 || count > NUM_BBP_FASTLOCK_PROFILES) {
+        return BLADERF_ERR_INVAL;
+    }
+    /* The Nios walks the profiles as (first + step) % 256 */
+    for (i = 0; i < count; i++) {
+        if (quick_tunes[i].nios_profile !=
+            (quick_tunes[0].nios_profile + i) % NUM_BBP_FASTLOCK_PROFILES) {
+            log_error("%s: profile numbers are not consecutive at step %u\n",
+                      __FUNCTION__, i);
+            return BLADERF_ERR_INVAL;
+        }
+    }
+
+    CHECK_STATUS(bladerf2_sweep_validate_config(config));
+    if (config->fft_size != SWEEP_FPGA_FFT_SIZE) {
+        log_error("%s: the FPGA implements a %u-point FFT only\n", __FUNCTION__,
+                  SWEEP_FPGA_FFT_SIZE);
+        return BLADERF_ERR_UNSUPPORTED;
+    }
+
+    {
+        struct bladerf2_board_data *board_data = dev->board_data;
+        if (!board_data->spur_cal_loaded &&
+            (bladerf2_sweep_spur_filter(config) & BLADERF_SWEEP_SPUR_CAL)) {
+            bladerf2_spur_cal_load(dev);
+        }
+    }
+
+    MUTEX_LOCK(&dev->lock);
+    status = _sweep_plan_locked(dev, ch, config, lo_hz, quick_tunes, count, plan);
+    MUTEX_UNLOCK(&dev->lock);
+
+    return status;
 }
 
 int bladerf_sweep_stop(struct bladerf *dev)

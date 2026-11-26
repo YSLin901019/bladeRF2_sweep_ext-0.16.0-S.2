@@ -68,6 +68,19 @@ int bladerf2_sweep_compute_plan(const struct bladerf_sweep_config *cfg,
                                 uint32_t max_steps,
                                 struct bladerf_sweep_plan *plan);
 
+/* Plan over caller-supplied LOs; fills one tile per LO (`tiles` has room
+ * for `count`). Same grid conventions as bladerf2_sweep_compute_plan(). */
+int bladerf2_sweep_compute_profile_plan(const struct bladerf_sweep_config *cfg,
+                                        uint32_t actual_fs_hz,
+                                        uint32_t actual_rx_rf_bw_hz,
+                                        const uint64_t *lo_hz,
+                                        uint32_t count,
+                                        uint64_t lo_min_hz,
+                                        uint64_t lo_max_hz,
+                                        uint32_t max_steps,
+                                        struct bladerf_sweep_plan *plan,
+                                        struct bladerf2_sweep_tile *tiles);
+
 int bladerf2_sweep_tile(const struct bladerf_sweep_plan *plan,
                         uint32_t step,
                         struct bladerf2_sweep_tile *tile);

@@ -108,6 +108,55 @@ uint32_t bladerf2_sweep_rf_bandwidth_policy(uint32_t usable_bw_hz,
     return (uint32_t)bw;
 }
 
+/* Fill every plan field from the grid: u usable bins, b output bins */
+static int fill_plan(const struct bladerf_sweep_config *cfg,
+                     uint32_t actual_fs_hz,
+                     uint32_t actual_rx_rf_bw_hz,
+                     uint64_t u,
+                     uint64_t b,
+                     uint64_t steps,
+                     struct bladerf_sweep_plan *plan)
+{
+    uint64_t n  = cfg->fft_size;
+    uint64_t fs = actual_fs_hz;
+    uint64_t samples_req, frames;
+    unsigned int detectors;
+
+    /* Dwell: whole non-overlapping FFT frames, never shorter than requested */
+    samples_req = (cfg->dwell_time_ns * fs + 999999999) / 1000000000;
+    frames      = (samples_req + n - 1) / n;
+    if (frames == 0) {
+        frames = 1;
+    }
+    if (frames > UINT32_MAX) {
+        return BLADERF_ERR_INVAL;
+    }
+
+    detectors = detector_count(cfg->power_mask);
+
+    memset(plan, 0, sizeof(*plan));
+    plan->requested                 = *cfg;
+    plan->actual_sample_rate_hz     = actual_fs_hz;
+    plan->actual_rx_rf_bandwidth_hz = actual_rx_rf_bw_hz;
+    plan->fft_frames_per_step       = (uint32_t)frames;
+    plan->samples_per_step          = frames * n;
+    plan->actual_dwell_time_ns =
+        (uint64_t)((double)plan->samples_per_step * 1e9 / (double)fs + 0.5);
+    plan->bin_width_hz              = (double)fs / (double)n;
+    plan->usable_bins               = (uint32_t)u;
+    plan->actual_usable_bandwidth_hz = (double)(u * fs) / (double)n;
+    plan->sweep_step_hz             = plan->actual_usable_bandwidth_hz;
+    plan->step_count                = (uint32_t)steps;
+    plan->output_start_freq_hz      = (double)cfg->start_freq_hz;
+    plan->output_bin_count          = (uint32_t)b;
+    plan->channel_count             = cfg->rx_both ? 2 : 1;
+    plan->result_value_count        = (size_t)b * detectors * plan->channel_count;
+    plan->result_buffer_bytes       = plan->result_value_count * sizeof(float);
+    plan->power_unit                = BLADERF_SWEEP_POWER_DBFS_PER_BIN;
+
+    return 0;
+}
+
 /* Nominal LO for a tile whose lowest retained bin is global bin g, rounded
  * to the nearest Hz. Exact value is start + (g + M) * Fs / N. */
 static uint64_t tile_lo_hz(uint64_t start_hz,
@@ -128,9 +177,8 @@ int bladerf2_sweep_compute_plan(const struct bladerf_sweep_config *cfg,
                                 struct bladerf_sweep_plan *plan)
 {
     int status;
-    uint64_t n, fs, u, m, b, n_full, r, steps, samples_req, frames;
+    uint64_t n, fs, u, m, b, n_full, r, steps;
     uint64_t lo_first, lo_last;
-    unsigned int detectors;
 
     if (plan == NULL) {
         return BLADERF_ERR_INVAL;
@@ -191,39 +239,106 @@ int bladerf2_sweep_compute_plan(const struct bladerf_sweep_config *cfg,
         return BLADERF_ERR_RANGE;
     }
 
-    /* Dwell: whole non-overlapping FFT frames, never shorter than requested */
-    samples_req = (cfg->dwell_time_ns * fs + 999999999) / 1000000000;
-    frames      = (samples_req + n - 1) / n;
-    if (frames == 0) {
-        frames = 1;
-    }
-    if (frames > UINT32_MAX) {
+    return fill_plan(cfg, actual_fs_hz, actual_rx_rf_bw_hz, u, b, steps, plan);
+}
+
+/* Global bin nearest to an LO at or above the start frequency */
+static int64_t lo_bin(uint64_t lo, uint64_t start, uint64_t fs, uint64_t n)
+{
+    return (int64_t)(((lo - start) * n + fs / 2) / fs);
+}
+
+int bladerf2_sweep_compute_profile_plan(const struct bladerf_sweep_config *cfg,
+                                        uint32_t actual_fs_hz,
+                                        uint32_t actual_rx_rf_bw_hz,
+                                        const uint64_t *lo_hz,
+                                        uint32_t count,
+                                        uint64_t lo_min_hz,
+                                        uint64_t lo_max_hz,
+                                        uint32_t max_steps,
+                                        struct bladerf_sweep_plan *plan,
+                                        struct bladerf2_sweep_tile *tiles)
+{
+    int status;
+    uint64_t n, fs, b;
+    int64_t m = 0;
+    uint32_t i;
+
+    if (plan == NULL || lo_hz == NULL || tiles == NULL) {
         return BLADERF_ERR_INVAL;
     }
 
-    detectors = detector_count(cfg->power_mask);
+    status = bladerf2_sweep_validate_config(cfg);
+    if (status != 0) {
+        return status;
+    }
+    if (actual_fs_hz == 0 || count == 0) {
+        return BLADERF_ERR_INVAL;
+    }
+    if (count > max_steps) {
+        return BLADERF_ERR_UNSUPPORTED;
+    }
 
-    memset(plan, 0, sizeof(*plan));
-    plan->requested                 = *cfg;
-    plan->actual_sample_rate_hz     = actual_fs_hz;
-    plan->actual_rx_rf_bandwidth_hz = actual_rx_rf_bw_hz;
-    plan->fft_frames_per_step       = (uint32_t)frames;
-    plan->samples_per_step          = frames * n;
-    plan->actual_dwell_time_ns =
-        (uint64_t)((double)plan->samples_per_step * 1e9 / (double)fs + 0.5);
-    plan->bin_width_hz              = (double)fs / (double)n;
-    plan->usable_bins               = (uint32_t)u;
-    plan->actual_usable_bandwidth_hz = (double)(u * fs) / (double)n;
-    plan->sweep_step_hz             = plan->actual_usable_bandwidth_hz;
-    plan->step_count                = (uint32_t)steps;
-    plan->output_start_freq_hz      = (double)cfg->start_freq_hz;
-    plan->output_bin_count          = (uint32_t)b;
-    plan->channel_count             = cfg->rx_both ? 2 : 1;
-    plan->result_value_count        = (size_t)b * detectors * plan->channel_count;
-    plan->result_buffer_bytes       = plan->result_value_count * sizeof(float);
-    plan->power_unit                = BLADERF_SWEEP_POWER_DBFS_PER_BIN;
+    n  = cfg->fft_size;
+    fs = actual_fs_hz;
+    b  = ((cfg->stop_freq_hz - cfg->start_freq_hz) * n) / fs + 1;
+    if (b > INT32_MAX) {
+        return BLADERF_ERR_INVAL;
+    }
 
-    return 0;
+    for (i = 0; i < count; i++) {
+        if (lo_hz[i] < lo_min_hz || lo_hz[i] > lo_max_hz) {
+            return BLADERF_ERR_RANGE;
+        }
+        if (lo_hz[i] < cfg->start_freq_hz || lo_hz[i] > cfg->stop_freq_hz ||
+            (i > 0 && lo_hz[i] <= lo_hz[i - 1])) {
+            return BLADERF_ERR_INVAL;
+        }
+    }
+
+    /* Each LO owns the bins up to the midpoint to its neighbours. Until m is
+     * known, first_local_bin is unset. */
+    for (i = 0; i < count; i++) {
+        int64_t dc    = lo_bin(lo_hz[i], cfg->start_freq_hz, fs, n);
+        int64_t first = (i == 0) ? 0 : (int64_t)tiles[i - 1].first_global_bin +
+                                           tiles[i - 1].bin_count;
+        int64_t last  = (i == count - 1)
+                            ? (int64_t)b - 1
+                            : (dc + lo_bin(lo_hz[i + 1], cfg->start_freq_hz, fs, n)) / 2;
+
+        if (last > (int64_t)b - 1) {
+            last = (int64_t)b - 1;
+        }
+        if (last < first) {
+            return BLADERF_ERR_INVAL;
+        }
+        tiles[i].lo_hz            = lo_hz[i];
+        tiles[i].first_global_bin = (uint32_t)first;
+        tiles[i].bin_count        = (uint32_t)(last - first + 1);
+        if (dc - first > m) {
+            m = dc - first;
+        }
+        if (last - dc > m) {
+            m = last - dc;
+        }
+    }
+
+    /* All tiles must lie within the FFT and within the usable bandwidth,
+     * with a bin of rounding allowance on either side */
+    if ((uint64_t)(2 * m + 1) > n ||
+        (uint64_t)(2 * m) * fs > (uint64_t)cfg->usable_bandwidth_hz * n + 2 * fs ||
+        2 * m + 1 < BLADERF2_SWEEP_MIN_USABLE_BINS) {
+        return BLADERF_ERR_INVAL;
+    }
+
+    for (i = 0; i < count; i++) {
+        int64_t dc = lo_bin(lo_hz[i], cfg->start_freq_hz, fs, n);
+        tiles[i].first_local_bin =
+            (uint32_t)(m - (dc - (int64_t)tiles[i].first_global_bin));
+    }
+
+    return fill_plan(cfg, actual_fs_hz, actual_rx_rf_bw_hz,
+                     (uint64_t)(2 * m + 1), b, count, plan);
 }
 
 int bladerf2_sweep_tile(const struct bladerf_sweep_plan *plan,
