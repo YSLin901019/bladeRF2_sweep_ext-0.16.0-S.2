@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bladeRF Sweep</title>
+<style>
+  :root { --bg:#111418; --fg:#e6e6e6; --muted:#9aa3ad; --grid:#2a3038; --panel:#1a1f26;
+          --rx1-avg:#4cc3ff; --rx1-max:#ffb347; --rx1-hold:#7bd88f;
+          --rx2-avg:#ff5fd2; --rx2-max:#ffe36b; --rx2-hold:#c9a8ff; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.4 system-ui, sans-serif; }
+  header { display:flex; flex-wrap:wrap; gap:12px 24px; align-items:center; padding:10px 16px; background:var(--panel); border-bottom:1px solid var(--grid); }
+  header h1 { font-size:16px; margin:0 12px 0 0; font-weight:600; }
+  .stat { color:var(--muted); } .stat b { color:var(--fg); font-weight:600; }
+  .flag { color:#ff6b6b; }
+  main { display:grid; grid-template-columns: 1fr 300px; gap:0; }
+  @media (max-width:900px) { main { grid-template-columns:1fr; } }
+  .plots { display:flex; flex-direction:column; height:calc(100vh - 62px); min-height:560px; }
+  #plot { width:100%; flex:3 1 0; min-height:240px; display:block; background:#0c0f12; }
+  .water { width:100%; flex:2 1 0; min-height:120px; display:block; background:#000; border-top:1px solid var(--grid); }
+  .water.hidden { display:none; }
+  aside { padding:12px 16px; background:var(--panel); border-left:1px solid var(--grid); overflow:auto; }
+  fieldset { border:1px solid var(--grid); border-radius:6px; margin:0 0 12px; padding:8px 10px; }
+  legend { color:var(--muted); padding:0 4px; }
+  label { display:flex; justify-content:space-between; align-items:center; gap:8px; margin:6px 0; }
+  input, select { width:130px; background:#0c0f12; color:var(--fg); border:1px solid var(--grid); border-radius:4px; padding:4px 6px; font:inherit; }
+  input[type=checkbox] { width:auto; }
+  button { background:var(--rx1-avg); color:#06121a; border:0; border-radius:4px; padding:6px 10px; font:inherit; font-weight:600; cursor:pointer; margin:4px 4px 0 0; }
+  button.secondary { background:#2a3038; color:var(--fg); }
+  .err { color:#ff6b6b; white-space:pre-wrap; }
+  .legend span { display:inline-block; margin-right:10px; white-space:nowrap; }
+  .legend i { display:inline-block; width:14px; height:3px; vertical-align:middle; margin-right:4px; }
+  .cursor { font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <h1>bladeRF 2.0 掃頻儀</h1>
+  <span class="stat">sweep <b id="s_seq">–</b></span>
+  <span class="stat"><b id="s_rate">–</b> sweeps/s</span>
+  <span class="stat">延遲 <b id="s_lat">–</b> ms</span>
+  <span class="stat">步數 <b id="s_steps">–</b></span>
+  <span class="stat">bin <b id="s_bin">–</b> kHz × <b id="s_bins">–</b></span>
+  <span class="stat flag" id="s_flags"></span>
+  <span class="stat" id="s_err"></span>
+</header>
+<main>
+  <div class="plots">
+    <canvas id="plot"></canvas>
+    <canvas id="water0" class="water"></canvas>
+    <canvas id="water1" class="water hidden"></canvas>
+  </div>
+  <aside>
+    <fieldset>
+      <legend>掃描範圍</legend>
+      <label>起始 (MHz) <input id="f_start" type="number" step="1"></label>
+      <label>結束 (MHz) <input id="f_stop" type="number" step="1"></label>
+      <label>每步可用頻寬 (MHz) <input id="f_bw" type="number" step="1"></label>
+      <label>Dwell (µs) <input id="f_dwell" type="number" step="10"></label>
+      <label>Settle (µs, 0=預設) <input id="f_settle" type="number" step="50"></label>
+    </fieldset>
+    <fieldset>
+      <legend>接收</legend>
+      <label>RX gain (dB) <input id="f_gain" type="number" step="1" min="-15" max="60"></label>
+      <label>掃描通道 <select id="f_channel"><option value="rx1">RX1</option><option value="rx2">RX2</option><option value="both">RX1 + RX2</option></select></label>
+      <label>保留 LO bin <input id="f_keeplo" type="checkbox"></label>
+      <label title="每個 tile 以 LO 為中心取代 ±N 個 bin（0 = 1）">LO 移除半寬 (bins) <input id="f_lobins" type="number" min="0" max="16" step="1"></label>
+      <label title="取樣時脈諧波：每 fs/2 = 30.72 MHz 一條線，取代 ±N 個 bin">保留時脈諧波 bin <input id="f_keepclk" type="checkbox"></label>
+      <label>時脈諧波移除半寬 (bins) <input id="f_clkbins" type="number" min="0" max="16" step="1"></label>
+      <label title="flash 內的接負載校正表（spurcal）">停用 flash 校正表 <input id="f_nocal" type="checkbox"></label>
+      <label title="預設會把每個 tile（每步 40 MHz）邊緣約 +1.5 dB 的底噪抬升攤平，消除接縫；勾選後保留原始 tile 形狀">保留 tile 邊界形狀 <input id="f_keepedges" type="checkbox"></label>
+      <div class="stat" id="s_cal">校正表：–</div>
+      <button id="b_apply">套用（重新規劃）</button>
+    </fieldset>
+    <fieldset>
+      <legend>顯示</legend>
+      <label>顯示 RX1 <input id="d_rx1" type="checkbox" checked></label>
+      <label>顯示 RX2 <input id="d_rx2" type="checkbox" checked></label>
+      <label>AVG <input id="d_avg" type="checkbox" checked></label>
+      <label>MAX <input id="d_max" type="checkbox"></label>
+      <label>Max hold <input id="d_hold" type="checkbox"></label>
+      <label>瀑布圖 <input id="w_on" type="checkbox" checked></label>
+      <label>瀑布圖來源 <select id="w_src"><option value="avg_peak">AVG</option><option value="max">MAX</option></select></label>
+      <label>縱軸上限 (dB) <input id="d_top" type="number" value="0" step="5"></label>
+      <label>縱軸下限 (dB) <input id="d_bot" type="number" value="-110" step="5"></label>
+      <label title="dBFS → dBm 的位移量：量測到的滿刻度輸入功率 P_fs(gain)。留空顯示 dBFS/bin">dBm 位移 (P_fs, dB) <input id="d_off" type="number" step="0.1" placeholder="dBFS"></label>
+      <div class="stat cursor" id="d_cursor">游標：–</div>
+      <button class="secondary" id="b_hold">清除 max hold</button>
+      <button class="secondary" id="b_water">清除瀑布圖</button>
+    </fieldset>
+    <div class="legend">
+      <span><i style="background:var(--rx1-avg)"></i>RX1 AVG</span><span><i style="background:var(--rx1-max)"></i>RX1 MAX</span><span><i style="background:var(--rx1-hold)"></i>RX1 hold</span><br>
+      <span><i style="background:var(--rx2-avg)"></i>RX2 AVG</span><span><i style="background:var(--rx2-max)"></i>RX2 MAX</span><span><i style="background:var(--rx2-hold)"></i>RX2 hold</span>
+    </div>
+    <div class="stat" id="s_stats"></div>
+    <div class="err" id="s_err2"></div>
+  </aside>
+</main>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const canvas = $("plot"), ctx = canvas.getContext("2d");
+  const COLORS = [
+    { avg: "#4cc3ff", avgPeak: "rgba(76,195,255,0.45)", max: "#ffb347", hold: "#7bd88f" },
+    { avg: "#ff5fd2", avgPeak: "rgba(255,95,210,0.45)", max: "#ffe36b", hold: "#c9a8ff" },
+  ];
+  let spec = null, status = null, cursorX = null, cfgLoaded = false, paused = false;
+
+  function fmtMHz(hz) { return (hz / 1e6).toFixed(hz < 1e9 ? 3 : 2); }
+  function axis() { return { top: parseFloat($("d_top").value), bot: parseFloat($("d_bot").value) }; }
+  function offset() { const o = parseFloat($("d_off").value); return isNaN(o) ? null : o; }
+  // channels to show: plan channel index -> boolean (plane 1 exists only with two channels)
+  function shown() {
+    const two = spec && spec.channels > 1;
+    return [$("d_rx1").checked, two && $("d_rx2").checked];
+  }
+  function traceFor(c) { return spec ? (spec.traces[String(c)] || null) : null; }
+  // a single-channel plan on RX2 delivers its data as plane 0 but is RX2
+  function singleIsRx2() { return status && status.config && status.config.channel === "rx2"; }
+  function chanName(c) { return (spec && spec.channels === 1 && singleIsRx2()) ? "RX2" : `RX${c + 1}`; }
+  function chanColor(c) { return COLORS[(spec && spec.channels === 1 && singleIsRx2()) ? 1 : c]; }
+
+  // ---------------- waterfall ----------------
+  const W_ROWS = 400;
+  const water = [0, 1].map(i => ({ canvas: $("water" + i), ctx: $("water" + i).getContext("2d"),
+                                    img: null, ictx: null, cols: 0, rows: 0 }));
+  let wLastSeq = -1;
+  function colormap(t) {   // 0..1: blue -> cyan -> green -> yellow -> red
+    t = Math.max(0, Math.min(1, t));
+    const stops = [[0,0,140],[0,60,255],[0,200,255],[0,230,120],[150,255,0],[255,230,0],[255,120,0],[220,0,0]];
+    const x = t * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(x)), f = x - i;
+    const c = stops[i].map((v, k) => Math.round(v + (stops[i + 1][k] - v) * f));
+    return `rgb(${c[0]},${c[1]},${c[2]})`;
+  }
+  function waterReset(w, cols) {
+    w.img = document.createElement("canvas"); w.img.width = cols; w.img.height = W_ROWS;
+    w.ictx = w.img.getContext("2d"); w.ictx.fillStyle = colormap(0); w.ictx.fillRect(0, 0, cols, W_ROWS);
+    w.cols = cols; w.rows = 0;
+  }
+  function waterPush(w, arr, bot, top, off) {
+    if (!w.img || w.cols !== arr.length) waterReset(w, arr.length);
+    w.ictx.drawImage(w.img, 0, 0, w.cols, W_ROWS - 1, 0, 1, w.cols, W_ROWS - 1);
+    for (let i = 0; i < w.cols; i++) {
+      const v = arr[i];
+      w.ictx.fillStyle = (v === null || !isFinite(v)) ? colormap(0) : colormap((v + off - bot) / (top - bot));
+      w.ictx.fillRect(i, 0, 1, 1);
+    }
+    w.rows = Math.min(W_ROWS, w.rows + 1);
+  }
+  function drawWater(w, label) {
+    const dpr = window.devicePixelRatio || 1;
+    const W = w.canvas.clientWidth * dpr, H = w.canvas.clientHeight * dpr;
+    if (W === 0 || H === 0) return;
+    if (w.canvas.width !== W || w.canvas.height !== H) { w.canvas.width = W; w.canvas.height = H; }
+    w.ctx.fillStyle = colormap(0); w.ctx.fillRect(0, 0, W, H);
+    const ml = 56 * dpr, mr = 12 * dpr;
+    if (w.img) { w.ctx.imageSmoothingEnabled = false; w.ctx.drawImage(w.img, 0, 0, w.cols, W_ROWS, ml, 0, W - ml - mr, H); }
+    w.ctx.fillStyle = "#0c0f12"; w.ctx.fillRect(0, 0, ml, H);
+    w.ctx.fillStyle = "#e6e6e6"; w.ctx.font = `${11 * dpr}px system-ui`; w.ctx.textAlign = "right"; w.ctx.textBaseline = "top";
+    w.ctx.fillText(label, ml - 6 * dpr, 4 * dpr);
+    w.ctx.fillStyle = "#9aa3ad"; w.ctx.fillText("新 ↑", ml - 6 * dpr, 18 * dpr);
+    w.ctx.textBaseline = "bottom"; w.ctx.fillText(`${w.rows} 筆`, ml - 6 * dpr, H - 4 * dpr);
+    if (cursorX !== null) {
+      const xx = cursorX * dpr; if (xx >= ml && xx <= W - mr) { w.ctx.strokeStyle = "#ffffff88"; w.ctx.beginPath(); w.ctx.moveTo(xx, 0); w.ctx.lineTo(xx, H); w.ctx.stroke(); }
+    }
+  }
+  function drawWaters() {
+    const sh = shown(), on = $("w_on").checked;
+    water[0].canvas.classList.toggle("hidden", !sh[0] || !on);
+    water[1].canvas.classList.toggle("hidden", !sh[1] || !on);
+    if (sh[0] && on) drawWater(water[0], chanName(0));
+    if (sh[1] && on) drawWater(water[1], chanName(1));
+  }
+  function waterClear() { water.forEach(w => { w.img = null; w.rows = 0; }); drawWaters(); }
+
+  // ---------------- status / data ----------------
+  async function pollStatus() {
+    try {
+      const r = await fetch("/api/status"); status = await r.json();
+      $("s_seq").textContent = status.seq;
+      $("s_rate").textContent = status.sweeps_per_s ? status.sweeps_per_s.toFixed(1) : "–";
+      $("s_lat").textContent = status.latency_ms ? status.latency_ms.toFixed(1) : "–";
+      $("s_steps").textContent = status.plan.steps ? `${status.steps}/${status.plan.steps}` : "–";
+      $("s_bin").textContent = status.plan.bin_hz ? (status.plan.bin_hz / 1e3).toFixed(1) : "–";
+      $("s_bins").textContent = status.plan.bins || "–";
+      const f = status.flags || 0, names = [];
+      if (f & 1) names.push("NO_SPECTRUM"); if (f & 2) names.push("LATE"); if (f & 4) names.push("UNLOCKED");
+      if (f & 8) names.push("MISSING"); if (f & 16) names.push("CORRUPT"); if (f & 32) names.push("FFT_OVF"); if (f & 64) names.push("RESTARTED");
+      if (f & 128) names.push("CAL");
+      $("s_flags").textContent = names.join(" ");
+      $("s_err").textContent = status.error ? "錯誤: " + status.error : "";
+      $("s_err2").textContent = status.error || "";
+      const st = status.stats || {};
+      $("s_stats").textContent = st.frames_received !== undefined ?
+        `frames ${st.frames_received} corrupt ${st.frames_corrupt} resync ${st.resyncs} missing ${st.steps_missing} restarted ${st.dwells_restarted} fft_ovf ${st.fft_overflows} · ${(st.bytes_received/1e6).toFixed(0)} MB` : "";
+      paused = status.paused;
+      if (!cfgLoaded && status.config) {
+        const c = status.config;
+        $("f_start").value = c.start_hz / 1e6; $("f_stop").value = c.stop_hz / 1e6; $("f_bw").value = c.bw_hz / 1e6;
+        $("f_dwell").value = c.dwell_ns / 1e3; $("f_settle").value = c.settle_us; $("f_gain").value = c.gain;
+        $("f_channel").value = c.channel; $("f_keeplo").checked = c.keep_lo; $("f_lobins").value = c.lo_bins || 0;
+        $("f_keepclk").checked = !!c.keep_clock; $("f_clkbins").value = c.clock_bins || 0; $("f_nocal").checked = !!c.no_cal; $("f_keepedges").checked = !!c.keep_edges; cfgLoaded = true;
+      }
+      $("d_rx2").disabled = !(status.plan.channels > 1);
+      const cal = status.cal || {};
+      $("s_cal").textContent = cal.present ? `校正表：${new Date(cal.timestamp * 1000).toLocaleString()}，RX${cal.channel_mask === 3 ? "1+2" : cal.channel_mask === 2 ? "2" : "1"}，gain ${(cal.gains_db || []).join("/")} dB，${cal.entries} 條${cal.serial_matches ? "" : "（序號不符）"}${(status.flags & 128) ? "，本次已套用" : ""}` : "校正表：無（flash 未校正）";
+    } catch (e) { $("s_err").textContent = "連線失敗"; }
+  }
+
+  async function pollSpectrum() {
+    try {
+      const points = Math.max(200, Math.floor(canvas.clientWidth * window.devicePixelRatio));
+      const r = await fetch(`/api/spectrum?points=${points}`); const s = await r.json();
+      if (!s.ready) return;
+      spec = s;
+      if (s.seq !== wLastSeq) {
+        wLastSeq = s.seq;
+        const { top, bot } = axis(); const off = offset() || 0; const key = $("w_src").value;
+        if ($("w_on").checked) {
+          for (let c = 0; c < s.channels; c++) {
+            const tr = s.traces[String(c)]; if (tr) waterPush(water[c], tr[key] || tr.avg_peak, bot, top, off);
+          }
+        }
+      }
+      draw(); drawWaters();
+    } catch (e) { /* retry */ }
+  }
+
+  // ---------------- spectrum ----------------
+  function draw() {
+    const dpr = window.devicePixelRatio || 1;
+    const W = canvas.clientWidth * dpr, H = canvas.clientHeight * dpr;
+    if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+    ctx.clearRect(0, 0, W, H);
+    if (!spec) return;
+    const off = offset(); const useOff = off !== null;
+    const { top, bot } = axis();
+    const ml = 56 * dpr, mr = 12 * dpr, mt = 10 * dpr, mb = 28 * dpr;
+    const pw = W - ml - mr, ph = H - mt - mb;
+    const f0 = spec.start_hz, f1 = spec.start_hz + spec.bin_hz * (spec.bins - 1), span = f1 - f0;
+    const y = v => mt + (top - (v + (useOff ? off : 0))) / (top - bot) * ph;
+    // grid
+    ctx.strokeStyle = "#2a3038"; ctx.lineWidth = dpr; ctx.fillStyle = "#9aa3ad"; ctx.font = `${11 * dpr}px system-ui`;
+    ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    const stepY = (top - bot) <= 60 ? 5 : 10;
+    for (let v = Math.ceil(bot / stepY) * stepY; v <= top; v += stepY) {
+      const yy = mt + (top - v) / (top - bot) * ph;
+      ctx.beginPath(); ctx.moveTo(ml, yy); ctx.lineTo(W - mr, yy); ctx.stroke();
+      ctx.fillText(v.toFixed(0), ml - 6 * dpr, yy);
+    }
+    ctx.textAlign = "center"; ctx.textBaseline = "top";
+    const stepF = [1e6, 2e6, 5e6, 10e6, 20e6, 50e6, 100e6, 200e6, 500e6, 1e9].find(s => span / s <= 12) || 1e9;
+    for (let f = Math.ceil(f0 / stepF) * stepF; f <= f1; f += stepF) {
+      const xx = ml + (f - f0) / span * pw;
+      ctx.beginPath(); ctx.moveTo(xx, mt); ctx.lineTo(xx, mt + ph); ctx.stroke();
+      ctx.fillText(fmtMHz(f), xx, mt + ph + 6 * dpr);
+    }
+    ctx.save(); ctx.translate(14 * dpr, mt + ph / 2); ctx.rotate(-Math.PI / 2); ctx.textBaseline = "middle";
+    ctx.fillText(useOff ? "dBm / bin" : "dBFS / bin", 0, 0); ctx.restore();
+    ctx.textAlign = "center"; ctx.fillText("MHz", W - mr - 16 * dpr, mt + ph + 6 * dpr);
+    // traces
+    const line = (arr, color, width) => {
+      const n = arr.length;
+      ctx.strokeStyle = color; ctx.lineWidth = width * dpr; ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < n; i++) {
+        const v = arr[i]; if (v === null || !isFinite(v)) continue;
+        const xx = ml + i / (n - 1) * pw, yy = Math.max(mt, Math.min(mt + ph, y(v)));
+        if (!started) { ctx.moveTo(xx, yy); started = true; } else ctx.lineTo(xx, yy);
+      }
+      ctx.stroke();
+    };
+    ctx.save(); ctx.beginPath(); ctx.rect(ml, mt, pw, ph); ctx.clip();
+    const sh = shown();
+    for (let c = 0; c < spec.channels; c++) {
+      if (!sh[c]) continue;
+      const tr = traceFor(c); if (!tr) continue;
+      const col = chanColor(c);
+      if ($("d_hold").checked) line(tr.hold, col.hold, 1);
+      if ($("d_max").checked) line(tr.max, col.max, 1);
+      if ($("d_avg").checked) { line(tr.avg_peak, col.avgPeak, 1); line(tr.avg, col.avg, 1.5); }
+    }
+    ctx.restore();
+    // cursor
+    if (cursorX !== null) {
+      const xx = cursorX * dpr;
+      if (xx >= ml && xx <= ml + pw) {
+        ctx.strokeStyle = "#ffffff55"; ctx.beginPath(); ctx.moveTo(xx, mt); ctx.lineTo(xx, mt + ph); ctx.stroke();
+        const f = f0 + (xx - ml) / pw * span, unit = useOff ? "dBm" : "dBFS";
+        const parts = [];
+        for (let c = 0; c < spec.channels; c++) {
+          if (!sh[c]) continue;
+          const tr = traceFor(c); if (!tr) continue;
+          const i = Math.round((xx - ml) / pw * (tr.avg_peak.length - 1));
+          parts.push(`${chanName(c)} ${(tr.avg_peak[i] + (useOff ? off : 0)).toFixed(1)} ${unit}`);
+        }
+        $("d_cursor").textContent = `游標：${fmtMHz(f)} MHz · ` + (parts.join(" · ") || "–") + "（bucket 峰值）";
+      }
+    } else {
+      $("d_cursor").textContent = "游標：–";
+    }
+  }
+
+  // ---------------- events ----------------
+  const moveHandler = e => { cursorX = e.offsetX; draw(); drawWaters(); };
+  const leaveHandler = () => { cursorX = null; draw(); drawWaters(); };
+  [canvas, water[0].canvas, water[1].canvas].forEach(c => { c.addEventListener("mousemove", moveHandler); c.addEventListener("mouseleave", leaveHandler); });
+  window.addEventListener("resize", () => { draw(); drawWaters(); });
+  ["d_rx1", "d_rx2", "d_avg", "d_max", "d_hold", "d_top", "d_bot", "d_off", "w_on"].forEach(id => $(id).addEventListener("input", () => { draw(); drawWaters(); }));
+  $("w_src").addEventListener("input", waterClear);
+  $("b_water").onclick = waterClear;
+  $("b_hold").onclick = () => fetch("/api/reset_hold", { method: "POST", body: "{}" });
+  $("b_apply").onclick = async () => {
+    const body = {
+      start_hz: parseFloat($("f_start").value) * 1e6, stop_hz: parseFloat($("f_stop").value) * 1e6,
+      bw_hz: parseFloat($("f_bw").value) * 1e6, dwell_ns: parseFloat($("f_dwell").value) * 1e3,
+      settle_us: parseFloat($("f_settle").value) || 0, gain: parseInt($("f_gain").value, 10),
+      channel: $("f_channel").value, keep_lo: $("f_keeplo").checked,
+      lo_bins: parseInt($("f_lobins").value, 10) || 0,
+      keep_clock: $("f_keepclk").checked, clock_bins: parseInt($("f_clkbins").value, 10) || 0,
+      no_cal: $("f_nocal").checked, keep_edges: $("f_keepedges").checked,
+    };
+    await fetch("/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    waterClear();
+  };
+
+  setInterval(pollStatus, 500); setInterval(pollSpectrum, 120);
+  pollStatus(); pollSpectrum();
+})();
+</script>
+</body>
+</html>

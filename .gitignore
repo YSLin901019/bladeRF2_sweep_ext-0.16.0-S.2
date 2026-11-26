@@ -1,0 +1,7 @@
+# 編譯產物（hdl/fpga/platforms/*/build 是建置腳本，需版控，勿忽略）
+/bladeRF/host/build/
+/bladeRF/host/build-*/
+/bladeRF/host/libraries/libbladeRF_bindings/python/build/
+__pycache__/
+*.pyc
+*.egg-info/
