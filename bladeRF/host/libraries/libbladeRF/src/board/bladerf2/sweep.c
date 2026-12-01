@@ -658,8 +658,14 @@ static float _sweep_median(float *v, uint32_t n)
  * estimate the common tile profile as the median over all complete tiles at
  * each bin offset, smooth it over +-8 bins, take the median of the central
  * half as the reference and subtract the linear-power excess of each offset
- * from every bin. Offsets near the tile LO are left alone so the LO filter
- * (or the raw LO line, when kept) is not altered. */
+ * from every bin. Within lo_guard of the tile LO the +-8 bin smoothing would
+ * smear the LO line into its neighbours, so the unsmoothed median is used
+ * there instead: the zero-IF DC offset and flicker noise leave a one-sided
+ * shoulder of about +3 dB over the next ~10 bins (61.44 MS/s, 200 us dwell)
+ * that otherwise shows as a spike at every LO. The bins the LO filter
+ * replaced are corrected the same way, since they were interpolated from
+ * that shoulder before flattening; with the LO filter off the raw line and
+ * its Hann neighbours are left alone. */
 #define SWEEP_FLATTEN_SMOOTH 8
 #define SWEEP_DB_TO_LN (M_LN10 / 10.0) /* exp(x * this) == 10^(x/10), faster than pow() */
 static void _sweep_flatten_tiles(const struct bladerf_sweep_plan *plan,
@@ -675,6 +681,8 @@ static void _sweep_flatten_tiles(const struct bladerf_sweep_plan *plan,
     uint32_t c, k, t, i, n;
     float *col, *prof, *sm, ref;
     int lo_guard = plan->requested.lo_spur_bins + SWEEP_FLATTEN_SMOOTH + 1;
+    /* half-width of the raw LO line to keep; -1 when the LO filter replaced it */
+    int lo_line  = (bladerf2_sweep_spur_filter(&plan->requested) & BLADERF_SWEEP_SPUR_LO) ? -1 : 2;
 
     if (U < 64 || tiles < 4) {
         return;
@@ -728,12 +736,15 @@ static void _sweep_flatten_tiles(const struct bladerf_sweep_plan *plan,
                 continue;
             }
             ref = _sweep_median(col, n);
-            /* linear-power excess per offset; none near the LO */
+            /* linear-power excess per offset: none on a kept raw LO line,
+             * the unsmoothed profile near the LO, the smoothed one elsewhere */
             for (k = 0; k < U; k++) {
-                if (!isfinite(sm[k]) || llabs((int64_t)k - (int64_t)(U / 2)) <= lo_guard) {
+                int64_t d = llabs((int64_t)k - (int64_t)(U / 2));
+                float v   = (d <= lo_guard) ? prof[k] : sm[k];
+                if (d <= lo_line || !isfinite(v)) {
                     sm[k] = 0.0f;
                 } else {
-                    sm[k] = (float)(pow(10.0, sm[k] / 10.0) - pow(10.0, ref / 10.0));
+                    sm[k] = (float)(pow(10.0, v / 10.0) - pow(10.0, ref / 10.0));
                 }
             }
             for (i = 0, t = 0; i < b; i++) {

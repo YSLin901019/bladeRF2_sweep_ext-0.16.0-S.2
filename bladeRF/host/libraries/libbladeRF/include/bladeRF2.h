@@ -664,10 +664,11 @@ struct bladerf_sweep_config {
     uint32_t spur_filter;
 
     /** Half-width of the replaced region at each tile LO for the LO filter,
-     *  in bins; 0 selects the default of 1 (the spur itself). Measured
-     *  residual with 1: a one-sided shoulder of about +2.5 dB over bins
-     *  +2..+7 of each tile; 7 removes it at the cost of 15 synthetic bins
-     *  per tile. Maximum 16. */
+     *  in bins; 0 selects the default of 1 (the spur itself). Next to it
+     *  the zero-IF DC offset leaves a one-sided shoulder of about +3 dB over
+     *  bins +2..+10 of each tile; with keep_tile_shape off (the default) the
+     *  tile flattening removes it, so a wider value only adds synthetic
+     *  bins. Maximum 16. */
     uint8_t lo_spur_bins;
 
     /** Half-width of the replaced region around each clock harmonic for
