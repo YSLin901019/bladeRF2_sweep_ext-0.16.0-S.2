@@ -258,4 +258,15 @@ void *sync_idx2buf(struct buffer_mgmt *b, unsigned int idx);
 
 int sync_prime_stream(struct bladerf_sync *sync, unsigned int timeout_ms);
 
+/**
+ * Ask the worker of an initialized sync interface to stop, without waiting.
+ *
+ * A running RX worker only sees the request when its next transfer
+ * completes. Callers that can make the device push data (e.g. a stream
+ * flush) do so after this call, so that the later sync_deinit() returns
+ * promptly instead of waiting for a transfer to fill. sync_deinit() remains
+ * required.
+ */
+void sync_request_stop(struct bladerf_sync *sync);
+
 #endif

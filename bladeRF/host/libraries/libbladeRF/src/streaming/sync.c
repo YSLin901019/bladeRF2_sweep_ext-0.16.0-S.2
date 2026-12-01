@@ -442,6 +442,13 @@ int sync_prime_stream(struct bladerf_sync *sync, unsigned int timeout_ms)
     return status;
 }
 
+void sync_request_stop(struct bladerf_sync *sync)
+{
+    if (sync != NULL && sync->initialized && sync->worker != NULL) {
+        sync_worker_submit_request(sync->worker, SYNC_WORKER_STOP);
+    }
+}
+
 /* Returns # of timestamps (or time steps) left in a message */
 static inline unsigned int ts_remaining(struct bladerf_sync *s)
 {

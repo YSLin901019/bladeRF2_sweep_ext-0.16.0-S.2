@@ -604,16 +604,54 @@ static void _sweep_remove_clock_spurs(const struct bladerf_sweep_plan *plan,
  * measurement does not exceed the recorded level by more than the gate
  * (widened by the gain mismatch), otherwise subtract the recorded spur
  * power from the peak bin. Marks the bins it touched in `handled`. */
-static int _sweep_cmp_float(const void *a, const void *b)
+/* k-th smallest of v[0..n-1] (Hoare quickselect, reorders v); afterwards
+ * v[0..k-1] <= v[k]. Values must be finite. */
+static float _sweep_select(float *v, uint32_t n, uint32_t k)
 {
-    float x = *(const float *)a, y = *(const float *)b;
-    return (x > y) - (x < y);
+    uint32_t lo = 0, hi = n - 1;
+
+    while (lo < hi) {
+        float pivot = v[lo + (hi - lo) / 2];
+        uint32_t i = lo, j = hi;
+        while (i <= j) {
+            while (v[i] < pivot) i++;
+            while (v[j] > pivot) j--;
+            if (i <= j) {
+                float t = v[i];
+                v[i] = v[j];
+                v[j] = t;
+                i++;
+                if (j == 0) break;
+                j--;
+            }
+        }
+        if (k <= j) {
+            hi = j;
+        } else if (k >= i) {
+            lo = i;
+        } else {
+            break;
+        }
+    }
+    return v[k];
 }
 
+/* Median of v[0..n-1], n > 0, values finite (reorders v). Same result as
+ * sorting, in linear time: the flatten filter takes one per tile offset. */
 static float _sweep_median(float *v, uint32_t n)
 {
-    qsort(v, n, sizeof(*v), _sweep_cmp_float);
-    return (n & 1) ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+    float hi = _sweep_select(v, n, n / 2), lo;
+    uint32_t i;
+
+    if (n & 1) {
+        return hi;
+    }
+    for (i = 1, lo = v[0]; i < n / 2; i++) {
+        if (v[i] > lo) {
+            lo = v[i];
+        }
+    }
+    return 0.5f * (lo + hi);
 }
 
 /* Flatten the per-tile response (see bladerf_sweep_config.keep_tile_shape):
@@ -623,6 +661,7 @@ static float _sweep_median(float *v, uint32_t n)
  * from every bin. Offsets near the tile LO are left alone so the LO filter
  * (or the raw LO line, when kept) is not altered. */
 #define SWEEP_FLATTEN_SMOOTH 8
+#define SWEEP_DB_TO_LN (M_LN10 / 10.0) /* exp(x * this) == 10^(x/10), faster than pow() */
 static void _sweep_flatten_tiles(const struct bladerf_sweep_plan *plan,
                                  const struct bladerf2_sweep_tile *map,
                                  struct bladerf_sweep_result *result,
@@ -709,7 +748,7 @@ static void _sweep_flatten_tiles(const struct bladerf_sweep_plan *plan,
                 if (!isfinite(plane[i]) || sm[off] == 0.0f) {
                     continue;
                 }
-                lin       = pow(10.0, plane[i] / 10.0);
+                lin       = exp(plane[i] * SWEEP_DB_TO_LN); /* 10^(dB/10) */
                 floor_lin = 0.1 * lin; /* never change a bin by more than 10 dB */
                 lin -= sm[off];
                 if (lin < floor_lin) {
@@ -1222,18 +1261,17 @@ static int _sweep_stream_start(struct bladerf *dev,
     state->stream_active = true;
     state->needs_drain   = false;
 
-    /* Start the stream worker now, before the engine runs: the first read
-     * launches the USB transfers, and frames produced before that would
-     * overflow the FPGA sample FIFO. The idle detector emits keepalive
-     * words, so this read normally returns within a few tens of ms. */
+    /* Start the stream worker now, before the engine runs, so the USB
+     * transfers are in flight when the first frames arrive (frames produced
+     * before that would overflow the FPGA sample FIFO). Priming starts the
+     * worker without waiting for data: a blocking read here would wait for
+     * the idle detector's keepalive words (one per FFT frame, ~30 k words/s
+     * at 30.72 MS/s) to fill a whole buffer, about 70 ms. The keepalive
+     * words then arrive ahead of the first frame and the parser skips them. */
     {
-        struct bladerf_metadata meta;
-        int status;
-        memset(&meta, 0, sizeof(meta));
-        meta.flags = BLADERF_META_FLAG_RX_NOW;
-        status = dev->board->sync_rx(dev, state->rx_buf, state->rx_buf_samples,
-                                     &meta, 200);
-        if (status != 0 && status != BLADERF_ERR_TIMEOUT) {
+        struct bladerf2_board_data *board_data = dev->board_data;
+        int status = sync_prime_stream(&board_data->sync[BLADERF_RX], 0);
+        if (status != 0) {
             _sweep_stream_stop(dev, state);
             return status;
         }
@@ -1241,18 +1279,35 @@ static int _sweep_stream_start(struct bladerf *dev,
     return 0;
 }
 
-/* Disable the RX channel and return the mux to baseband. The idle detector
- * keeps emitting one word per FFT frame, so the sync worker sees a
- * completed transfer and stops promptly. */
+/* Disable the RX channel and return the mux to baseband.
+ *
+ * Disabling the RX direction tears down the sync interface, whose worker
+ * only notices the stop request when its next USB transfer completes. With
+ * the detector idle that takes until its keepalive words (one per FFT
+ * frame) fill a transfer, ~30 ms on average. So the stop is requested first
+ * and the detector is then asked to flush (SWEEP_FLUSH_WORDS zero words,
+ * enough to complete at least one transfer). The engine must be stopped:
+ * the flush is a step trigger, which a running engine's next step would
+ * override. */
 static int _sweep_stream_stop(struct bladerf *dev,
                               struct bladerf2_sweep_state *state)
 {
+    struct bladerf2_board_data *board_data = dev->board_data;
     int status = 0, s2;
 
     if (!state->stream_active) {
         return 0;
     }
     state->stream_active = false;
+
+    if (board_data->sync[BLADERF_RX].initialized) {
+        sync_request_stop(&board_data->sync[BLADERF_RX]);
+        /* best effort: without the flush the worker still stops on the
+         * next keepalive-filled transfer */
+        if (_sweep_reg_write(dev, NIOS_SWEEP_REG_CTRL, NIOS_SWEEP_CTRL_FLUSH) != 0) {
+            log_debug("%s: stream flush request failed\n", __FUNCTION__);
+        }
+    }
     /* The second channel goes first: the sync interface is torn down by
      * the call that disables the RX direction, and until then the idle
      * detector's keepalive words (FFT input = the plan channel) must keep
